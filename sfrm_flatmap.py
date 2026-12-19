@@ -1586,26 +1586,6 @@ def cmd_signcheck(args) -> int:
     return 0
 
 
-def _peek_frame_number(path: str) -> int | None:
-    """Read the SIMX NUMBER card without decoding pixels (None for SMV)."""
-    try:
-        with open(path, "rb") as fh:
-            head = fh.read(65536)
-    except OSError:
-        return None
-    if head.lstrip().startswith(b"{"):
-        return None
-    txt = head.decode("ascii", errors="replace")
-    for off in range(0, (len(txt) // 80) * 80, 80):
-        card = txt[off:off + 80]
-        if card[:7].strip() == "NUMBER":
-            try:
-                return int(float(card[8:].split()[0]))
-            except (ValueError, IndexError):
-                return None
-    return None
-
-
 def cmd_transform(args) -> int:
     paths = _expand(args.files)
     if not paths:
@@ -1613,28 +1593,24 @@ def cmd_transform(args) -> int:
         return 2
     os.makedirs(args.out_dir, exist_ok=True)
     rc = 0
-    for idx, path in enumerate(paths):
+    for path in paths:
         base = os.path.basename(path)
         stem = base.rsplit(".", 1)[0]
         ext = ".img" if args.format == "img" else ".sfrm"
+        # keep the input's own name, only the extension changes
         out_stem = stem + args.suffix
-        # MOSFLM and dxtbx both derive the image template from the filename:
-        # the frame number must be a run of digits ENDING the stem, just
-        # before the extension ("run_0001.img" ok; "run_0001_flat.img" or
-        # "run_flat.img" are not).  Append a frame-number token when needed
-        # so the output opens everywhere by construction.
+        out_path = os.path.join(args.out_dir, f"{out_stem}{ext}")
         if not re.search(r"\d+$", out_stem):
-            n = _peek_frame_number(path)
-            if n is None:
-                n = idx + 1
-            out_stem = f"{out_stem}_{n:04d}"
+            # MOSFLM and dxtbx derive the image template from the filename and
+            # want the frame number as digits ENDING the stem; warn rather
+            # than rename, the name is the user's choice.
             print(
-                f"  note: appended frame number -> "
-                f"{os.path.basename(out_stem)}{ext} (filename templates in "
-                "MOSFLM/dials need digits immediately before the extension)",
+                f"  WARNING: {os.path.basename(out_path)} does not end in "
+                "digits; MOSFLM ('invalid file name format') and dials.import "
+                "('could not determine template') need a frame number right "
+                "before the extension - rename it if a tool complains.",
                 file=sys.stderr,
             )
-        out_path = os.path.join(args.out_dir, f"{out_stem}{ext}")
         try:
             rep = transform_frame(
                 path,
@@ -2216,9 +2192,9 @@ def test_output_naming(tmpdir):
         args = build_parser().parse_args(["transform", src, "-o", out_dir])
         assert cmd_transform(args) == 0
         names = sorted(os.listdir(out_dir))
-        # no NUMBER card in the file -> falls back to the call index (1)
-        assert names == ["run_flat_0001.img"], names
-        assert re.search(r"\d+\.img$", names[0])
+        # same name as the input, only the extension changes
+        assert names == ["run.img"], names
+        assert re.search(r"\d+\.img$", names[0]) is None  # warn-only case
 
         # digits anywhere in the stem are not enough: the SUFFIX breaks the
         # trailing-digit run, so the frame number is appended here too
@@ -2230,7 +2206,8 @@ def test_output_naming(tmpdir):
         args2 = build_parser().parse_args(["transform", src2, "-o", out_dir2])
         assert cmd_transform(args2) == 0
         names2 = sorted(os.listdir(out_dir2))
-        assert names2 == ["run_0003_flat_0001.img"], names2
+        assert names2 == ["run_0003.img"], names2
+        assert re.search(r"\d+\.img$", names2[0])
 
 
 
@@ -2318,7 +2295,9 @@ def build_parser():
     sp = sub.add_parser("transform", help="re-project frames onto a flat detector")
     sp.add_argument("files", nargs="+")
     sp.add_argument("-o", "--out-dir", required=True)
-    sp.add_argument("--suffix", default="_flat")
+    sp.add_argument("--suffix", default="",
+                    help="appended to the input stem; default keeps the "
+                         "input's own name (only the extension changes)")
     sp.add_argument("--format", choices=("img", "sfrm"), default="img",
                     help="output format: ADSC SMV (.img, default) or "
                          "Bruker SIMX (.sfrm)")

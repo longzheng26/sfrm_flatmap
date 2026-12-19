@@ -357,15 +357,16 @@ The output was cross-checked against **dxtbx** and **dials.import**: identical
 pixels (sum and min/max), distance, pixel size, beam centre (mm) and
 wavelength.
 
-> **Output naming:** MOSFLM and `dials.import` both derive the image template
-> from the *filename*, and both want the frame number as a run of digits
-> **ending the stem, immediately before the extension** (`run_0001.img`;
-> `run_0001_flat.img` or `run_flat.img` are rejected - MOSFLM with
-> "invalid file name format / could not determine template from filename",
-> dials with "Could not determine filename template"). The transform therefore
-> appends a `_NNNN` frame-number token whenever `stem+suffix` does not end in
-> digits (taken from the SIMX `NUMBER` card when present, else the call
-> index), and prints a note when it does.
+> **Output naming:** the output keeps the input's own stem - `run_0001.sfrm`
+> becomes `run_0001.img` in the output folder (`--suffix` is still available
+> if you want a marker).  Note that MOSFLM and `dials.import` derive the image
+> template from the *filename* and want the frame number as a run of digits
+> **ending the stem, immediately before the extension**: `run_0001.img` is
+> fine, while `run_0001_flat.img` or `run_flat.img` are rejected (MOSFLM:
+> "invalid file name format / could not determine template from filename";
+> dials: "Could not determine filename template").  When the resulting name
+> does not end in digits the transform prints a warning but keeps your name -
+> renaming is your call.
 
 
 ---
