@@ -237,6 +237,7 @@ python sfrm_flatmap.py transform 'run_####.sfrm' -o flat/ --write-mask
 | `--omega-axis` | `row` | swing axis parallel to the rows (`row`, Bruker default) or the columns |
 | `--no-detpar-yaw` | off | do not fold DETPAR yaw into 2θ |
 | `--band` | `512` | row-band size (memory control for big frames) |
+| `--format` | `img` | output format: ADSC SMV (`.img`, default) or Bruker SIMX (`.sfrm`) |
 | `--jacobian` | `none` | see *Photometric neutrality and `--jacobian`* below |
 | `--write-mask` | off | also save `<stem>_mask.npy` of pixels with real data |
 | `--quiet` | off | print one line per frame |
@@ -313,7 +314,7 @@ scattering angles, ω advanced in the header) so you can exercise the whole
 workflow.  The phantom is static — it is a geometry test, not a simulation of a
 real rotation dataset.
 
-### `selftest` — 11 checks
+### `selftest` — 12 checks
 
 ```
   PASS  identity_mapping             2theta = 0 with the beam left in place -> identity
@@ -329,7 +330,30 @@ real rotation dataset.
   PASS  sfrm_roundtrip               header + pixels survive write/read, checksums agree
   PASS  end_to_end                   synthetic swung run -> transform -> centred shadow, spots on target
   PASS  jacobian_apply_flag          --jacobian apply == none / Omega_flat * K, and is not a no-op
+  PASS  smv_output                   .img output: header populated (TYPE/BYTE_ORDER/SIZE/PIXEL_SIZE/DISTANCE/TWOTHETA/OSC/WAVELENGTH/BEAM_CENTER in mm), reads back, SIMX path still works
 ```
+
+#### Output format and header population
+
+`transform` writes **ADSC SMV (`.img`)** by default (`--format sfrm` keeps the
+Bruker SIMX output).  The header is written in the brace/`KEY=value;` layout
+with `HEADER_BYTES` giving the exact data offset, and is fully populated for
+the *new* geometry:
+
+| item | value written |
+|---|---|
+| `TYPE` / `BYTE_ORDER` | `unsigned_short` / `little_endian` |
+| `SIZE1` / `SIZE2` | columns / rows (fast / slow) |
+| `PIXEL_SIZE`, `DISTANCE` | unchanged pixel size; virtual distance D_v |
+| `TWOTHETA` | `0.0000` (the swing is removed) |
+| `OSC_START`, `OSC_RANGE`, `WAVELENGTH`, `TIME`, `PHI`, `AXIS` | carried over from the input frame |
+| `BEAM_CENTER_X` / `BEAM_CENTER_Y` | **millimetres**, X along the slow axis and Y along the fast axis (ADSC convention): `X = row_px * pixel`, `Y = col_px * pixel` |
+| `DATE`, `DETECTOR_SN`, `BEAMLINE` | carried over when the input header has them |
+
+Pixels are unsigned 16-bit little-endian, clipped with the clip reported.
+The output was cross-checked against **dxtbx**: identical pixels (sum and
+min/max), distance, pixel size, beam centre (mm) and wavelength.
+
 
 ---
 

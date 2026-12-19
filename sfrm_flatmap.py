@@ -48,10 +48,17 @@ Only numpy is required (scipy is used for ``--interp cubic`` if present).
 Usage
 -----
     python sfrm_flatmap.py info      run_*.sfrm
-    python sfrm_flatmap.py transform run_*.sfrm -o flat/
+    python sfrm_flatmap.py transform run_*.sfrm -o flat/     -> .img (ADSC SMV)
+    python sfrm_flatmap.py transform run_*.sfrm -o flat/ --format sfrm
     python sfrm_flatmap.py transform run_*.sfrm -o flat/ --jacobian apply
-    python sfrm_flatmap.py verify    flat/run_0001.sfrm
+    python sfrm_flatmap.py verify    flat/run_0001.img
     python sfrm_flatmap.py selftest
+
+The transform writes **ADSC SMV (.img)** by default -- brace-delimited
+HEADER_BYTES header, unsigned short little-endian pixels, beam centre in
+millimetres (X slow / Y fast) -- so the result drops straight into DIALS,
+MOSFLM/iMosflm, ADXV and anything else that speaks SMV.  ``--format sfrm``
+keeps the Bruker SIMX output; the reader accepts either.
 
 ``--jacobian`` note: the reprojection itself is photometrically *neutral*.
 For a central ray fan the solid angle subtended by one pixel is a property of
@@ -409,8 +416,161 @@ def decode_pixels(path: str, f: SfrmFrame) -> np.ndarray:
     return img.reshape(nrows, ncols)
 
 
+# ----------------------------------------------------------------------
+# ADSC SMV / .img  (output format, and input for verify/info)
+# ----------------------------------------------------------------------
+#
+# Header layout (verified against a real 2002 Quantum file, the CCP4 wiki
+# and the OpenReadout provenance doc):
+#
+#   {\nHEADER_BYTES=  512;\nKEY=value;\n...\n}
+#
+# padded with spaces to HEADER_BYTES, then raw pixels.  TYPE names use
+# underscores (unsigned_short); BYTE_ORDER decides endianness.  The beam
+# centre is stored in MILLIMETRES with X along the slow axis and Y along
+# the fast axis (so col_px = BEAM_CENTER_Y / PIXEL_SIZE, row_px =
+# BEAM_CENTER_X / PIXEL_SIZE) -- writing them as pixels is a classic bug.
+
+
+def parse_smv_header(blob: bytes):
+    """Parse a brace-delimited SMV header -> (items dict, HEADER_BYTES)."""
+    items: dict = {}
+    header_bytes = None
+    for line in blob.decode("ascii", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s in ("{", "}") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        items[k.strip()] = v.strip().rstrip(";").strip()
+        if k.strip() == "HEADER_BYTES":
+            header_bytes = int(float(items["HEADER_BYTES"]))
+    return items, header_bytes
+
+
+def parse_smv(path: str):
+    """Read an ADSC SMV/.img frame -> (SfrmFrame, ndarray)."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    items, header_bytes = parse_smv_header(raw[:min(len(raw), 65536)])
+    if header_bytes is None:
+        raise ValueError(f"{path}: SMV header without HEADER_BYTES")
+    size1 = int(float(items["SIZE1"]))
+    size2 = int(float(items["SIZE2"]))
+    little = items.get("BYTE_ORDER", "little_endian").lower().startswith("little")
+    dt = np.dtype("<u2" if little else ">u2")
+    need = size1 * size2 * 2
+    data = raw[header_bytes:header_bytes + need]
+    if len(data) < need:
+        raise ValueError(
+            f"{path}: truncated SMV data ({len(data)} of {need} bytes)"
+        )
+    img = np.frombuffer(data, dtype=dt).astype(np.int64).reshape(size2, size1)
+
+    f = SfrmFrame()
+    f.path = path
+    f.header = items
+    f.header_bytes = header_bytes
+    f.nrows, f.ncols = size2, size1
+    f.bpp = 2
+    f.pixel_size_mm = float(items.get("PIXEL_SIZE", 0.1))
+    f.distance_mm = float(items.get("DISTANCE", 0.0))
+    f.wavelength = float(items.get("WAVELENGTH", 1.5418))
+    f.two_theta_deg = float(items.get("TWOTHETA", 0.0))
+    f.omega_deg = float(items.get("OSC_START", 0.0))
+    f.scan_increme = float(items.get("OSC_RANGE", 0.0))
+    f.phi_deg = float(items.get("PHI", 0.0))
+    f.exposure_time = float(items.get("TIME", 1.0))
+    px = f.pixel_size_mm or 1.0
+    f.beam_col_px = float(items.get("BEAM_CENTER_Y", 0.0)) / px   # fast axis
+    f.beam_row_px = float(items.get("BEAM_CENTER_X", 0.0)) / px   # slow axis
+    f.axis_id = {"2theta": 1, "omega": 2, "phi": 3, "chi": 4}.get(
+        items.get("AXIS", "").lower(), 2)
+    f.det_name = items.get("DETECTOR_SN", "")
+    return f, img
+
+
+def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
+              two_theta_deg: float = 0.0, beam_col_px: float | None = None,
+              beam_row_px: float | None = None, distance_mm: float | None = None,
+              big_endian: bool = False) -> dict:
+    """Write an ADSC SMV/.img frame with a fully populated header.
+
+    The header describes the *new* (flat, centred) geometry; scan metadata
+    (oscillation, wavelength, exposure, date, serial, beamline) is carried
+    over from the input frame.  Pixels are unsigned 16-bit little-endian
+    (clipped, with the clip reported).
+    """
+    img = np.rint(np.asarray(pixels, dtype=float))
+    if img.ndim != 2:
+        raise ValueError("pixels must be 2D")
+    nrows, ncols = img.shape
+    if beam_col_px is None:
+        beam_col_px = frame.beam_col_px
+    if beam_row_px is None:
+        beam_row_px = frame.beam_row_px
+    if distance_mm is None:
+        distance_mm = frame.distance_mm
+
+    clipped = bool(img.min() < 0 or img.max() > 65535)
+    img = np.clip(img, 0, 65535)
+    px = frame.pixel_size_mm
+
+    items = [
+        ("DIM", "2"),
+        ("TYPE", "unsigned_short"),
+        ("BYTE_ORDER", "big_endian" if big_endian else "little_endian"),
+        ("SIZE1", str(ncols)),          # samples per row (fast axis)
+        ("SIZE2", str(nrows)),          # rows (slow axis)
+        ("PIXEL_SIZE", f"{px:.6f}"),
+        ("DISTANCE", f"{distance_mm:.6f}"),
+        ("TWOTHETA", f"{two_theta_deg:.4f}"),
+        ("OSC_START", f"{frame.omega_deg:.4f}"),
+        ("OSC_RANGE", f"{frame.scan_increme:.4f}"),
+        ("WAVELENGTH", f"{frame.wavelength:.6f}"),
+        # millimetres, X along the slow axis and Y along the fast axis
+        ("BEAM_CENTER_X", f"{beam_row_px * px:.4f}"),
+        ("BEAM_CENTER_Y", f"{beam_col_px * px:.4f}"),
+        ("TIME", f"{frame.exposure_time:.6f}"),
+        ("PHI", f"{frame.phi_deg:.4f}"),
+        ("AXIS", frame.axis_name.lower()),
+    ]
+    for key in ("DATE", "DETECTOR_SN", "BEAMLINE"):
+        v = frame.header.get(key)
+        if v:
+            items.append((key, str(v)))
+
+    item_text = "".join(f"{k}={v};\n" for k, v in items)
+    hb = None
+    for cand in (512, 1024, 2048, 4096, 8192):
+        if len(f"{{\nHEADER_BYTES=  {cand};\n".encode()) + len(item_text.encode()) + 2 <= cand:
+            hb = cand
+            break
+    if hb is None:
+        hb = len(item_text.encode()) + 64
+    header = ("{\nHEADER_BYTES=  " + str(hb) + ";\n" + item_text + "}").encode("ascii")
+    header = header.ljust(hb, b" ")
+
+    order = ">" if big_endian else "<"
+    with open(path, "wb") as fh:
+        fh.write(header)
+        fh.write(np.ascontiguousarray(img.astype(order + "u2")).tobytes())
+    return {
+        "clipped": clipped,
+        "bytes": os.path.getsize(path),
+        "format": "smv",
+        "header_bytes": hb,
+        "min": int(img.min()),
+        "max": int(img.max()),
+        "shape": img.shape,
+    }
+
+
 def read_frame(path: str):
-    """Parse and decode a frame; returns (SfrmFrame, ndarray)."""
+    """Parse and decode a frame (.sfrm or .img); returns (SfrmFrame, ndarray)."""
+    with open(path, "rb") as fh:
+        head = fh.read(16)
+    if head.lstrip().startswith(b"{") and b"HEADER_BYTES" in head:
+        return parse_smv(path)
     f = parse_frame(path)
     return f, decode_pixels(path, f)
 
@@ -443,11 +603,21 @@ def write_frame(
     distance_mm: float | None = None,
     bpp: int | str = "auto",
     hdrblks: int = 15,
+    fmt: str | None = None,
 ) -> dict:
-    """Write a .sfrm frame whose header describes the *new* geometry.
+    """Write a frame whose header describes the *new* geometry.
 
+    ``fmt`` is "sfrm" (Bruker SIMX) or "img" (ADSC SMV); None picks by
+    file extension (.img/.smv -> SMV, otherwise SIMX).
     Returns a small dict with what was written (range, clipping, bytes).
     """
+    if fmt is None:
+        fmt = ("img" if os.path.splitext(path)[1].lower() in (".img", ".smv")
+               else "sfrm")
+    if fmt == "img":
+        return write_smv(path, pixels, frame, two_theta_deg=two_theta_deg,
+                         beam_col_px=beam_col_px, beam_row_px=beam_row_px,
+                         distance_mm=distance_mm)
     img = np.asarray(pixels)
     if img.ndim != 2:
         raise ValueError("pixels must be 2D")
@@ -923,6 +1093,7 @@ def transform_frame(
     band: int = 512,
     write_mask: bool = False,
     jacobian: str = "none",
+    fmt: str = "img",
 ) -> dict:
     """Re-project one frame onto the flat virtual detector."""
     frame, img = read_frame(path)
@@ -997,6 +1168,7 @@ def transform_frame(
         beam_col_px=beam_col,
         beam_row_px=beam_row,
         distance_mm=D_v,
+        fmt=fmt,
     )
     if write_mask:
         np.save(os.path.splitext(out_path)[0] + "_mask.npy", mask)
@@ -1019,6 +1191,8 @@ def transform_frame(
         "interp": interp,
         "clipped": info["clipped"],
         "bytes": info["bytes"],
+        "format": info.get("format", "sfrm"),
+        "header_bytes": info.get("header_bytes"),
         "shape": img.shape,
     }
 
@@ -1411,9 +1585,8 @@ def cmd_transform(args) -> int:
     for path in paths:
         base = os.path.basename(path)
         stem = base.rsplit(".", 1)[0]
-        out_path = os.path.join(
-            args.out_dir, f"{stem}{args.suffix}.sfrm"
-        )
+        ext = ".img" if args.format == "img" else ".sfrm"
+        out_path = os.path.join(args.out_dir, f"{stem}{args.suffix}{ext}")
         try:
             rep = transform_frame(
                 path,
@@ -1730,7 +1903,7 @@ def test_end_to_end(tmpdir):
             assert abs(tilted.beam_col_px - (60.0 + 50.0 * math.tan(
                 math.radians(tt)) / 0.1)) < 1e-9
 
-            out = os.path.join(td, f"flat_{tt:g}.sfrm")
+            out = os.path.join(td, f"flat_{tt:g}.img")
             rep = transform_frame(src, out, interp="linear",
                                   beam_col=127.5, beam_row=127.5,
                                   write_mask=True)
@@ -1911,6 +2084,69 @@ def test_jacobian_apply_flag(tmpdir):
 
 
 
+def test_smv_output(tmpdir):
+    """transform writes ADSC SMV/.img with a fully populated header."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=tmpdir) as td:
+        src = os.path.join(td, "synth_0001.sfrm")
+        f = _synth_frame(12.0, D=50.0, px=0.1, nrows=128, ncols=128,
+                         beam_col=40.0, beam_row=64.0)
+        tilted = TiltedPanel.from_frame(f)
+        img, placed = _synth_image(tilted, spots=((5.0, 0.0), (6.0, 200.0)))
+        assert placed
+        write_frame(src, img, f, two_theta_deg=12.0,
+                    beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                    distance_mm=f.distance_mm)
+
+        dst = os.path.join(td, "synth_flat.img")
+        rep = transform_frame(src, dst, interp="linear",
+                              beam_col=63.5, beam_row=63.5)
+        assert rep["format"] == "smv"
+        with open(dst, "rb") as fh:
+            raw = fh.read()
+        assert raw.startswith(b"{\nHEADER_BYTES=")
+        items, hb = parse_smv_header(raw[:min(len(raw), 65536)])
+        assert items["TYPE"] == "unsigned_short"
+        assert items["BYTE_ORDER"] == "little_endian"
+        assert int(items["SIZE1"]) == 128 and int(items["SIZE2"]) == 128
+        assert abs(float(items["TWOTHETA"])) < 1e-9
+        assert abs(float(items["DISTANCE"]) - rep["virtual_distance"]) < 1e-9
+        assert abs(float(items["PIXEL_SIZE"]) - 0.1) < 1e-9
+        assert float(items["WAVELENGTH"]) > 0
+        assert abs(float(items["OSC_START"]) - f.omega_deg) < 1e-9
+        # beam centre in MILLIMETRES (X slow / Y fast) and centred
+        bcx = float(items["BEAM_CENTER_X"]) / 0.1
+        bcy = float(items["BEAM_CENTER_Y"]) / 0.1
+        assert abs(bcy - 63.5) < 0.5 and abs(bcx - 63.5) < 0.5, (bcx, bcy)
+        assert len(raw) == hb + 128 * 128 * 2
+
+        # reads back through the same reader, geometry and pixels intact
+        f2, arr2 = read_frame(dst)
+        assert abs(f2.two_theta_deg) < 1e-9
+        assert abs(f2.beam_col_px - bcy) < 1e-6
+        assert abs(f2.beam_row_px - bcx) < 1e-6
+        assert abs(f2.distance_mm - rep["virtual_distance"]) < 1e-9
+        assert arr2.shape == (128, 128)
+        assert arr2.min() >= 0 and arr2.max() <= 65535
+        assert arr2.sum() > 0
+        # and the SIMX path still works via --format sfrm / .sfrm names
+        dst2 = os.path.join(td, "synth_flat.sfrm")
+        transform_frame(src, dst2, interp="linear", fmt="sfrm",
+                        beam_col=63.5, beam_row=63.5)
+        with open(dst2, "rb") as fh:
+            assert fh.read(6).startswith(b"FORMAT")
+        f3, arr3 = read_frame(dst2)
+        assert abs(f3.two_theta_deg) < 1e-9
+        assert np.array_equal(arr3.astype(np.int64),
+                              np.rint(arr2).astype(np.int64)) or \
+            np.abs(arr3 - arr2).max() <= 1
+
+
+
+
+
+
 TESTS = [
     test_identity_mapping,
     test_beam_is_centred,
@@ -1923,6 +2159,7 @@ TESTS = [
     test_sfrm_roundtrip,
     test_end_to_end,
     test_jacobian_apply_flag,
+    test_smv_output,
 ]
 
 
@@ -1937,7 +2174,7 @@ def cmd_selftest(args) -> int:
                 continue
             try:
                 if t in (test_end_to_end, test_sfrm_roundtrip,
-                         test_jacobian_apply_flag):
+                         test_jacobian_apply_flag, test_smv_output):
                     t(td)
                 else:
                     t()
@@ -1991,6 +2228,9 @@ def build_parser():
     sp.add_argument("files", nargs="+")
     sp.add_argument("-o", "--out-dir", required=True)
     sp.add_argument("--suffix", default="_flat")
+    sp.add_argument("--format", choices=("img", "sfrm"), default="img",
+                    help="output format: ADSC SMV (.img, default) or "
+                         "Bruker SIMX (.sfrm)")
     sp.add_argument("--interp", choices=("linear", "nearest", "cubic"),
                     default="linear")
     sp.add_argument("--virtual-distance", default="perpendicular",
