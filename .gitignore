@@ -7,6 +7,13 @@ __pycache__/
 # --- regenerable demo data (recreate with: python sfrm_flatmap.py mksynth)
 demo*/
 
+# --- dials/dxtbx test artefacts ------------------------------------------
+imported.expt
+imported.refl
+dials.import.log
+*.expt
+*.refl
+
 # --- OS / editor junk ------------------------------------------------------
 .DS_Store
 Thumbs.db
