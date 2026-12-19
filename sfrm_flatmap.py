@@ -1586,6 +1586,26 @@ def cmd_signcheck(args) -> int:
     return 0
 
 
+def _peek_frame_number(path: str) -> int | None:
+    """Read the SIMX NUMBER card without decoding pixels (None for SMV)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return None
+    if head.lstrip().startswith(b"{"):
+        return None
+    txt = head.decode("ascii", errors="replace")
+    for off in range(0, (len(txt) // 80) * 80, 80):
+        card = txt[off:off + 80]
+        if card[:7].strip() == "NUMBER":
+            try:
+                return int(float(card[8:].split()[0]))
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
 def cmd_transform(args) -> int:
     paths = _expand(args.files)
     if not paths:
@@ -1593,22 +1613,28 @@ def cmd_transform(args) -> int:
         return 2
     os.makedirs(args.out_dir, exist_ok=True)
     rc = 0
-    for path in paths:
+    for idx, path in enumerate(paths):
         base = os.path.basename(path)
         stem = base.rsplit(".", 1)[0]
         ext = ".img" if args.format == "img" else ".sfrm"
-        out_path = os.path.join(args.out_dir, f"{stem}{args.suffix}{ext}")
-        if ext == ".img" and not re.search(r"\d", stem):
-            # dxtbx builds a scan template from the filename; a name without
-            # digits makes dials.import fail with "Could not determine
-            # filename template".  MOSFLM is unaffected, but warn anyway.
+        out_stem = stem + args.suffix
+        # MOSFLM and dxtbx both derive the image template from the filename:
+        # the frame number must be a run of digits ENDING the stem, just
+        # before the extension ("run_0001.img" ok; "run_0001_flat.img" or
+        # "run_flat.img" are not).  Append a frame-number token when needed
+        # so the output opens everywhere by construction.
+        if not re.search(r"\d+$", out_stem):
+            n = _peek_frame_number(path)
+            if n is None:
+                n = idx + 1
+            out_stem = f"{out_stem}_{n:04d}"
             print(
-                f"  WARNING: {os.path.basename(out_path)} has no digits in its "
-                "name; dials.import needs at least one digit to build a scan "
-                "template (rename it, or pass a --suffix containing a frame "
-                "number).",
+                f"  note: appended frame number -> "
+                f"{os.path.basename(out_stem)}{ext} (filename templates in "
+                "MOSFLM/dials need digits immediately before the extension)",
                 file=sys.stderr,
             )
+        out_path = os.path.join(args.out_dir, f"{out_stem}{ext}")
         try:
             rep = transform_frame(
                 path,
@@ -2173,6 +2199,43 @@ def test_smv_output(tmpdir):
 
 
 
+def test_output_naming(tmpdir):
+    """Output names end in digits so MOSFLM/dials can build a template."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=tmpdir) as td:
+        src = os.path.join(td, "run.sfrm")          # no trailing digits
+        f = _synth_frame(12.0, D=50.0, px=0.1, nrows=64, ncols=64,
+                         beam_col=20.0, beam_row=32.0)
+        tilted = TiltedPanel.from_frame(f)
+        img, _ = _synth_image(tilted, spots=((4.0, 0.0),))
+        write_frame(src, img, f, two_theta_deg=12.0,
+                    beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                    distance_mm=f.distance_mm)
+        out_dir = os.path.join(td, "out")
+        args = build_parser().parse_args(["transform", src, "-o", out_dir])
+        assert cmd_transform(args) == 0
+        names = sorted(os.listdir(out_dir))
+        # no NUMBER card in the file -> falls back to the call index (1)
+        assert names == ["run_flat_0001.img"], names
+        assert re.search(r"\d+\.img$", names[0])
+
+        # digits anywhere in the stem are not enough: the SUFFIX breaks the
+        # trailing-digit run, so the frame number is appended here too
+        src2 = os.path.join(td, "run_0003.sfrm")
+        write_frame(src2, img, f, two_theta_deg=12.0,
+                    beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                    distance_mm=f.distance_mm)
+        out_dir2 = os.path.join(td, "out2")
+        args2 = build_parser().parse_args(["transform", src2, "-o", out_dir2])
+        assert cmd_transform(args2) == 0
+        names2 = sorted(os.listdir(out_dir2))
+        assert names2 == ["run_0003_flat_0001.img"], names2
+
+
+
+
+
 TESTS = [
     test_identity_mapping,
     test_beam_is_centred,
@@ -2186,6 +2249,7 @@ TESTS = [
     test_end_to_end,
     test_jacobian_apply_flag,
     test_smv_output,
+    test_output_naming,
 ]
 
 
@@ -2200,7 +2264,8 @@ def cmd_selftest(args) -> int:
                 continue
             try:
                 if t in (test_end_to_end, test_sfrm_roundtrip,
-                         test_jacobian_apply_flag, test_smv_output):
+                         test_jacobian_apply_flag, test_smv_output,
+                         test_output_naming):
                     t(td)
                 else:
                     t()
