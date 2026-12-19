@@ -1,0 +1,14 @@
+# --- local environment / build artefacts ---------------------------------
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# --- regenerable demo data (recreate with: python sfrm_flatmap.py mksynth)
+demo*/
+
+# --- OS / editor junk ------------------------------------------------------
+.DS_Store
+Thumbs.db
+*.swp
+*~
