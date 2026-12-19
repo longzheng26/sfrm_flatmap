@@ -348,11 +348,18 @@ the *new* geometry:
 | `TWOTHETA` | `0.0000` (the swing is removed) |
 | `OSC_START`, `OSC_RANGE`, `WAVELENGTH`, `TIME`, `PHI`, `AXIS` | carried over from the input frame |
 | `BEAM_CENTER_X` / `BEAM_CENTER_Y` | **millimetres**, X along the slow axis and Y along the fast axis (ADSC convention): `X = row_px * pixel`, `Y = col_px * pixel` |
+| `DENZO_XBEAM` / `DENZO_YBEAM` | **millimetres**, denzo/MOSFLM convention: X fast, Y slow (`X = col_px * pixel`, `Y = row_px * pixel`). MOSFLM/denzo read *these*, not `BEAM_CENTER_*`, so omitting them leaves MOSFLM without a beam |
+| `BIN` / `ADC` | `none` / `fast` - present in every real ADSC header; some readers look for them |
 | `DATE`, `DETECTOR_SN`, `BEAMLINE` | carried over when the input header has them |
 
 Pixels are unsigned 16-bit little-endian, clipped with the clip reported.
-The output was cross-checked against **dxtbx**: identical pixels (sum and
-min/max), distance, pixel size, beam centre (mm) and wavelength.
+The output was cross-checked against **dxtbx** and **dials.import**: identical
+pixels (sum and min/max), distance, pixel size, beam centre (mm) and
+wavelength.
+
+> `dials.import` builds a scan template from the *filename* and fails with
+> "Could not determine filename template" on names without any digit. The
+> transform warns when it writes such a name; MOSFLM is unaffected.
 
 
 ---

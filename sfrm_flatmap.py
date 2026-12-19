@@ -81,6 +81,7 @@ import argparse
 import glob
 import math
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -519,6 +520,9 @@ def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
         ("DIM", "2"),
         ("TYPE", "unsigned_short"),
         ("BYTE_ORDER", "big_endian" if big_endian else "little_endian"),
+        # present in every real ADSC header; some readers look for them
+        ("BIN", "none"),
+        ("ADC", "fast"),
         ("SIZE1", str(ncols)),          # samples per row (fast axis)
         ("SIZE2", str(nrows)),          # rows (slow axis)
         ("PIXEL_SIZE", f"{px:.6f}"),
@@ -527,14 +531,21 @@ def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
         ("OSC_START", f"{frame.omega_deg:.4f}"),
         ("OSC_RANGE", f"{frame.scan_increme:.4f}"),
         ("WAVELENGTH", f"{frame.wavelength:.6f}"),
-        # millimetres, X along the slow axis and Y along the fast axis
+        # ADSC convention: millimetres, X along the slow axis, Y along the
+        # fast axis (col_px = Y/px, row_px = X/px)
         ("BEAM_CENTER_X", f"{beam_row_px * px:.4f}"),
         ("BEAM_CENTER_Y", f"{beam_col_px * px:.4f}"),
+        # denzo/mosflm convention (CCP4 wiki: added at ALS "to specify the
+        # beam position for denzo or mosflm", the same axes swapped and in mm):
+        # DENZO_X = fast axis, DENZO_Y = slow axis.  MOSFLM looks for these,
+        # not for BEAM_CENTER_*, so omitting them leaves it without a beam.
+        ("DENZO_XBEAM", f"{beam_col_px * px:.4f}"),
+        ("DENZO_YBEAM", f"{beam_row_px * px:.4f}"),
         ("TIME", f"{frame.exposure_time:.6f}"),
         ("PHI", f"{frame.phi_deg:.4f}"),
         ("AXIS", frame.axis_name.lower()),
     ]
-    for key in ("DATE", "DETECTOR_SN", "BEAMLINE"):
+    for key in ("DATE", "DETECTOR_SN", "BEAMLINE", "ACC_TIME"):
         v = frame.header.get(key)
         if v:
             items.append((key, str(v)))
@@ -1587,6 +1598,17 @@ def cmd_transform(args) -> int:
         stem = base.rsplit(".", 1)[0]
         ext = ".img" if args.format == "img" else ".sfrm"
         out_path = os.path.join(args.out_dir, f"{stem}{args.suffix}{ext}")
+        if ext == ".img" and not re.search(r"\d", stem):
+            # dxtbx builds a scan template from the filename; a name without
+            # digits makes dials.import fail with "Could not determine
+            # filename template".  MOSFLM is unaffected, but warn anyway.
+            print(
+                f"  WARNING: {os.path.basename(out_path)} has no digits in its "
+                "name; dials.import needs at least one digit to build a scan "
+                "template (rename it, or pass a --suffix containing a frame "
+                "number).",
+                file=sys.stderr,
+            )
         try:
             rep = transform_frame(
                 path,
@@ -2119,6 +2141,10 @@ def test_smv_output(tmpdir):
         bcx = float(items["BEAM_CENTER_X"]) / 0.1
         bcy = float(items["BEAM_CENTER_Y"]) / 0.1
         assert abs(bcy - 63.5) < 0.5 and abs(bcx - 63.5) < 0.5, (bcx, bcy)
+        # denzo/mosflm pair: X fast, Y slow, mm
+        assert abs(float(items["DENZO_XBEAM"]) - 63.5 * 0.1) < 0.05
+        assert abs(float(items["DENZO_YBEAM"]) - 63.5 * 0.1) < 0.05
+        assert items.get("BIN") == "none" and items.get("ADC") == "fast"
         assert len(raw) == hb + 128 * 128 * 2
 
         # reads back through the same reader, geometry and pixels intact

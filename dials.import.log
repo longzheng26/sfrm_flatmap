@@ -1,0 +1,18 @@
+DIALS (2018) Acta Cryst. D74, 85-97. https://doi.org/10.1107/S2059798317017235
+DIALS 3.31
+The following parameters have been modified:
+
+input {
+  experiments = <image files>
+}
+
+--------------------------------------------------------------------------------
+  format: <class 'dxtbx.format.FormatSMVADSCNoDateStamp.FormatSMVADSCNoDateStamp'>
+  template: /home/zen-l/Unsloth_Projects/DIALS_MOD/sfrm_flatmap/demo_flat/flatx/img_####.img:1:1
+  num images: 1
+  sequences:
+    still:    0
+    sweep:    1
+  num stills: 0
+--------------------------------------------------------------------------------
+Writing experiments to imported.expt
