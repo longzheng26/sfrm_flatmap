@@ -237,6 +237,7 @@ python sfrm_flatmap.py transform 'run_####.sfrm' -o flat/ --write-mask
 | `--omega-axis` | `row` | swing axis parallel to the rows (`row`, Bruker default) or the columns |
 | `--no-detpar-yaw` | off | do not fold DETPAR yaw into 2θ |
 | `--band` | `512` | row-band size (memory control for big frames) |
+| `--jacobian` | `none` | see *Photometric neutrality and `--jacobian`* below |
 | `--write-mask` | off | also save `<stem>_mask.npy` of pixels with real data |
 | `--quiet` | off | print one line per frame |
 
@@ -254,6 +255,40 @@ got data from the tilted panel:
 ```
 
 A 1024² frame takes ~0.15 s.
+
+#### Photometric neutrality and `--jacobian`
+
+The reprojection is a **central projection from the sample**: every ray leaves
+the sample once and is intercepted by exactly one pixel on *each* panel.  The
+solid angle a pixel subtends is a property of its **ray bundle**, not of the
+surface it lands on, so for any two surfaces viewing the same bundle
+
+```
+Omega_tilted(pixel) = dA_t cos(alpha_t) / r_t^2  =  dOmega  =  dA_f cos(alpha_f) / r_f^2 = Omega_flat(pixel)
+```
+
+The tilted-vs-flat pixel-area Jacobian is therefore **identically 1** — the
+selftest pins it (`solid_angle_is_preserved`, to 1e-6), and the transform
+report line `intensities : unchanged (the map preserves solid angle per pixel)`
+is that identity, not a claim about convenience.  Resampled counts already
+equal what a flat detector at D_v would have recorded; **no rescaling is
+needed and `--jacobian` never multiplies by a tilted/flat ratio.**
+
+What *does* vary across the image is the per-pixel solid angle itself:
+
+```
+Omega_flat(col, row) = px^2 * P_z / r^3        (P = sample->pixel vector, flat normal = z)
+```
+
+so a uniformly scattering crystal still shows a geometric brightness ramp
+(large Omega near the beam axis, smaller at the field edges).  `--jacobian
+apply` divides the resampled counts by that field —
+`I = C / Omega_flat`, times one global constant so medians stay on the counts
+scale — turning counts-per-pixel into **flux per solid angle**, which is what
+radial profiles, intensity comparisons and structure-factor work want.  The
+new selftest (`jacobian_apply_flag`) checks the applied output equals
+`none / Omega_flat * K` exactly (to u2 rounding) and that the flag is not a
+no-op.
 
 ### `verify` — did the beam really end up centred?
 
@@ -278,7 +313,7 @@ scattering angles, ω advanced in the header) so you can exercise the whole
 workflow.  The phantom is static — it is a geometry test, not a simulation of a
 real rotation dataset.
 
-### `selftest` — 10 checks
+### `selftest` — 11 checks
 
 ```
   PASS  identity_mapping             2theta = 0 with the beam left in place -> identity
@@ -293,6 +328,7 @@ real rotation dataset.
                                      all four (axis, sign) cases recovered, runner-up >5x further
   PASS  sfrm_roundtrip               header + pixels survive write/read, checksums agree
   PASS  end_to_end                   synthetic swung run -> transform -> centred shadow, spots on target
+  PASS  jacobian_apply_flag          --jacobian apply == none / Omega_flat * K, and is not a no-op
 ```
 
 ---

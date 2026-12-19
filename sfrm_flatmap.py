@@ -53,6 +53,16 @@ Usage
     python sfrm_flatmap.py verify    flat/run_0001.sfrm
     python sfrm_flatmap.py selftest
 
+``--jacobian`` note: the reprojection itself is photometrically *neutral*.
+For a central ray fan the solid angle subtended by one pixel is a property of
+the ray bundle, not of the surface it lands on, so the tilted/flat pixel-area
+Jacobian is identically 1 (pinned by ``test_solid_angle_is_preserved``) and
+the resampled counts already equal what a flat detector would have recorded.
+``--jacobian apply`` therefore does not undo a Jacobian (there is none); it
+divides by the per-pixel solid angle Omega_flat(v) = px^2 * P_z / r^3 so the
+output reads as flux per solid angle (median-normalised for display scale),
+which is what intensity comparisons and radial profiles want.
+
 See README.md for the geometry, the options and the caveats.
 
 MIT License -- see the README.
@@ -809,6 +819,32 @@ def solid_angle_jacobian(flat: FlatPanel, tilted: TiltedPanel, col, row,
     return out
 
 
+def flat_pixel_solid_angle(flat: FlatPanel, col=None, row=None) -> np.ndarray:
+    """Solid angle (sr) subtended at the sample by one flat-panel pixel.
+
+        Omega = a * cos(incidence) / r^2
+
+    with the flat panel normal = z, so cos(incidence) = P_z / r and
+
+        Omega = px^2 * P_z / r^3 .
+
+    This is the *per-pixel* solid angle (the bundle each pixel sees), not a
+    tilted-vs-flat ratio: the latter is identically 1 (see
+    :func:`solid_angle_jacobian`).  Dividing resampled counts by this field
+    converts counts-per-pixel into flux-per-solid-angle.
+    """
+    if col is None:
+        jj, ii = np.meshgrid(np.arange(flat.nrows), np.arange(flat.ncols),
+                             indexing="ij")
+        col, row = ii.astype(float), jj.astype(float)
+    P = flat.to_lab(np.asarray(col, float), np.asarray(row, float))
+    r2 = np.sum(P * P, axis=-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        omega = np.where(r2 > 0, flat.pixel * flat.pixel * P[..., 2] /
+                         (r2 * np.sqrt(r2)), 0.0)
+    return omega
+
+
 # ----------------------------------------------------------------------
 # resampling
 # ----------------------------------------------------------------------
@@ -886,6 +922,7 @@ def transform_frame(
     omega_axis=OMEGA_AXIS_DEFAULT,
     band: int = 512,
     write_mask: bool = False,
+    jacobian: str = "none",
 ) -> dict:
     """Re-project one frame onto the flat virtual detector."""
     frame, img = read_frame(path)
@@ -927,6 +964,19 @@ def transform_frame(
         m = valid.copy()
         mask[r_start:r_stop] = m
         n_valid += int(m.sum())
+
+    if jacobian == "apply":
+        # flux per solid angle: divide by the per-pixel solid angle of the
+        # flat panel.  (The tilted-vs-flat Jacobian is identically 1 -- see
+        # flat_pixel_solid_angle -- so this is the only non-trivial
+        # solid-angle operation there is.)
+        omega = flat_pixel_solid_angle(flat)
+        good = mask & (omega > 0)
+        if good.any():
+            flux = out / np.where(omega > 0, omega, 1.0)
+            # one global constant so the median stays on the counts scale
+            k = float(np.median(out[good])) / float(np.median(flux[good]))
+            out = np.where(good, flux * k, out)
 
     total = frame.nrows * frame.ncols
     if n_valid < 0.02 * total:
@@ -1379,6 +1429,7 @@ def cmd_transform(args) -> int:
                 omega_axis=OMEGA_AXIS_CHOICES[args.omega_axis],
                 band=args.band,
                 write_mask=args.write_mask,
+                jacobian=args.jacobian,
             )
         except Exception as exc:
             print(f"{base}: ERROR {exc}", file=sys.stderr)
@@ -1812,6 +1863,54 @@ def test_sign_is_recovered_from_the_shadow():
         assert min(others) > 5 * winner[4], (axis_name, sign, others, winner[4])
 
 
+def test_jacobian_apply_flag(tmpdir):
+    """--jacobian apply divides by the per-pixel solid angle, exactly.
+
+    The tilted-vs-flat Jacobian is identically 1 (pinned elsewhere), so the
+    only non-trivial solid-angle operation is the per-pixel Omega division:
+    out_apply == out_none / Omega_flat * K with K the median ratio.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=tmpdir) as td:
+        src = os.path.join(td, "synth_0001.sfrm")
+        f = _synth_frame(12.0, D=50.0, px=0.1, nrows=128, ncols=128,
+                         beam_col=40.0, beam_row=64.0)
+        tilted = TiltedPanel.from_frame(f)
+        rng = np.random.default_rng(4)
+        img = rng.integers(100, 40000, size=(128, 128)).astype(np.int64)
+        write_frame(src, img, f, two_theta_deg=12.0,
+                    beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                    distance_mm=f.distance_mm)
+
+        outs = {}
+        for mode in ("none", "apply"):
+            dst = os.path.join(td, f"flat_{mode}.sfrm")
+            transform_frame(src, dst, jacobian=mode, write_mask=True)
+            frame_out, arr = read_frame(dst)
+            mask = np.load(os.path.join(td, f"flat_{mode}_mask.npy"))
+            outs[mode] = (arr.astype(float), mask)
+        none_arr, mask = outs["none"]
+        app_arr, _ = outs["apply"]
+
+        flat = FlatPanel(tilted.distance, tilted.pixel, tilted.ncols, tilted.nrows,
+                         (tilted.ncols - 1) / 2.0, (tilted.nrows - 1) / 2.0)
+        omega = flat_pixel_solid_angle(flat)
+        good = mask & (omega > 0) & (none_arr > 0)
+        assert good.sum() > 500, f"only {good.sum()} usable pixels"
+        flux_none = none_arr / np.where(omega > 0, omega, 1.0)
+        k = float(np.median(none_arr[good])) / float(np.median(flux_none[good]))
+        expect = flux_none * k
+        rel = np.abs(app_arr[good] - expect[good]) / np.maximum(expect[good], 1e-9)
+        assert rel.max() < 2e-3, f"max rel dev {rel.max():.2e} (u2 rounding)"
+        # the flag must actually change the output (not a no-op)
+        assert not np.allclose(app_arr[good], none_arr[good], rtol=1e-6)
+
+
+
+
+
+
 TESTS = [
     test_identity_mapping,
     test_beam_is_centred,
@@ -1823,6 +1922,7 @@ TESTS = [
     test_sign_is_recovered_from_the_shadow,
     test_sfrm_roundtrip,
     test_end_to_end,
+    test_jacobian_apply_flag,
 ]
 
 
@@ -1836,7 +1936,8 @@ def cmd_selftest(args) -> int:
             if args.tests and not any(n in name for n in args.tests):
                 continue
             try:
-                if t is test_end_to_end or t is test_sfrm_roundtrip:
+                if t in (test_end_to_end, test_sfrm_roundtrip,
+                         test_jacobian_apply_flag):
                     t(td)
                 else:
                     t()
@@ -1908,6 +2009,12 @@ def build_parser():
     sp.add_argument("--no-detpar-yaw", action="store_true")
     sp.add_argument("--band", type=int, default=512,
                     help="row band size for the resampling (memory control)")
+    sp.add_argument("--jacobian", choices=("none", "apply"), default="none",
+                    help="none: counts as recorded (the reprojection is "
+                         "photometrically neutral, Jacobian identically 1); "
+                         "apply: divide by the per-pixel solid angle so "
+                         "intensities read as flux per solid angle "
+                         "(median-normalised for display scale)")
     sp.add_argument("--write-mask", action="store_true",
                     help="also save a *_mask.npy of valid pixels")
     sp.add_argument("--quiet", action="store_true")
