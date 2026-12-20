@@ -173,6 +173,7 @@ class SfrmFrame:
     axis_id: int = 2
     scan_start: float = 0.0
     scan_increme: float = 0.0
+    frame_angle: float = 0.0   # per-frame spindle/crystal angle (START card)
     exposure_time: float = 1.0
 
     dettype: str = ""
@@ -314,14 +315,12 @@ def parse_frame(path: str) -> SfrmFrame:
     f.scan_increme = float(hdr.get("INCREME", "0").split()[0])
     f.exposure_time = float(hdr.get("CUMULAT", hdr.get("ELAPSDA", "1.0")).split()[0])
 
-    # phi is the crystal angle.  Writers that do not repeat it per frame leave
-    # the ANGLES phi slot at 0; then it is phi = start + (frame-1)*increment,
-    # with START the initial phi of a phi run.  omega (a detector mounting
-    # constant) is never used here.
-    _num = int(float(hdr["NUMBER"].split()[0])) if hdr.get("NUMBER") else 0
-    if (f.axis_id == 3 and f.phi_deg == 0.0 and f.scan_increme != 0.0
-            and _num > 1):
-        f.phi_deg = f.scan_start + (_num - 1) * f.scan_increme
+    # Per-frame spindle/crystal angle: the START card, exactly as the
+    # reference sfrm2imosflm.py treats it (and recomputes it per frame when a
+    # writer does not advance it).  ANGLES[1]/[2] are kept for information
+    # only: Bruker's omega is not the spindle angle MOSFLM calls phi, and the
+    # detector omega (0/90/180/270 mount) is not in the header at all.
+    f.frame_angle = f.scan_start
 
     ccd = _floats(hdr.get("CCDPARM", ""), [0, 0, 0, 0, 0])[:5]
     if ccd[1] > 0 and ccd[2] > 0:
@@ -488,24 +487,17 @@ def parse_smv(path: str):
     f.two_theta_deg = float(items.get("TWOTHETA", 0.0))
     f.omega_deg = float(items.get("OSC_START", 0.0))
     f.scan_increme = float(items.get("OSC_RANGE", 0.0))
-    f.phi_deg = float(items.get("PHI", 0.0))
+    f.phi_deg = float(items.get("PHI", 0.0))   # information only
+    # the per-frame spindle/crystal angle is OSC_START (the reference writes
+    # the same value into OSC_START and PHI); the PHI item is not a source
+    f.frame_angle = f.omega_deg
     f.exposure_time = float(items.get("TIME", 1.0))
     px = f.pixel_size_mm or 1.0
     f.beam_col_px = float(items.get("BEAM_CENTER_Y", 0.0)) / px   # fast axis
     f.beam_row_px = float(items.get("BEAM_CENTER_X", 0.0)) / px   # slow axis
     f.axis_id = {"2theta": 1, "omega": 2, "phi": 3, "chi": 4}.get(
         items.get("AXIS", "").lower(), 2)
-    # phi is the crystal angle: it starts at an initial value and increments
-    # with the crystal rotation.  omega is a detector mounting constant
-    # (0/90/180/270) that is NOT part of the scan and is not in the header -
-    # never derive a per-frame angle from it.  The per-frame phi lives in the
-    # PHI item; writers that park the spindle angle in OSC_START instead
-    # (PHI == 0) fall back to it; SMV headers carry no frame index, so the
-    # start+increment derivation is a SIMX-only fallback (see parse_frame).
-    if f.axis_id == 3 and f.phi_deg == 0.0 and f.omega_deg != 0.0:
-        f.phi_deg = f.omega_deg
-    elif f.axis_id == 4 and f.phi_deg == 0.0 and f.omega_deg != 0.0:
-        f.chi_deg = f.omega_deg      # SMV headers have no CHI item
+
     f.det_name = items.get("DETECTOR_SN", "")
     return f, img
 
@@ -536,11 +528,10 @@ def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
     img = np.clip(img, 0, 65535)
     px = frame.pixel_size_mm
 
-    # the scan angle of THIS frame, on the axis the header names: for a phi
-    # or chi scan the spindle is that axis, so OSC_START ("spindle start for
-    # this image") carries it as well as the axis field itself.
-    scan_angle = {2: frame.omega_deg, 3: frame.phi_deg,
-                  4: frame.chi_deg}.get(frame.axis_id, frame.omega_deg)
+    # the per-frame spindle/crystal angle: the reference sfrm2imosflm.py
+    # writes the same value into OSC_START and PHI (the MOSFLM spindle slot),
+    # and never puts a detector omega in the header at all.
+    frame_angle = frame.frame_angle or frame.scan_start
     items = [
         ("DIM", "2"),
         ("TYPE", "unsigned_short"),
@@ -553,7 +544,7 @@ def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
         ("PIXEL_SIZE", f"{px:.6f}"),
         ("DISTANCE", f"{distance_mm:.6f}"),
         ("TWOTHETA", f"{two_theta_deg:.4f}"),
-        ("OSC_START", f"{scan_angle:.4f}"),
+        ("OSC_START", f"{frame_angle:.4f}"),
         ("OSC_RANGE", f"{frame.scan_increme:.4f}"),
         ("WAVELENGTH", f"{frame.wavelength:.6f}"),
         # ADSC convention: millimetres, X along the slow axis, Y along the
@@ -567,7 +558,7 @@ def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
         ("DENZO_XBEAM", f"{beam_col_px * px:.4f}"),
         ("DENZO_YBEAM", f"{beam_row_px * px:.4f}"),
         ("TIME", f"{frame.exposure_time:.6f}"),
-        ("PHI", f"{frame.phi_deg:.4f}"),
+        ("PHI", f"{frame_angle:.4f}"),
         ("AXIS", frame.axis_name.lower()),
     ]
     for key in ("DATE", "DETECTOR_SN", "BEAMLINE", "ACC_TIME"):
@@ -691,14 +682,14 @@ def write_frame(
         f"{beam_col_px:.4f} {beam_row_px:.4f} {beam_col_px:.4f} {beam_row_px:.4f}"
     )
     hdr["ANGLES"] = (
-        f"{two_theta_deg:.6f} {frame.omega_deg:.6f} "
+        f"{two_theta_deg:.6f} {frame.frame_angle or frame.scan_start:.6f} "
         f"{frame.phi_deg:.6f} {frame.chi_deg:.6f}"
     )
     hdr["ENDING"] = hdr["ANGLES"]
     # stamp the scan cards from the parsed FIELDS, not from the copied input
     # header: a stale INCREME card here is what made downstream tools read
     # the wrong oscillation increment (and then wrote it into OSC_RANGE).
-    hdr["START"] = f"{frame.scan_start:.6f}"
+    hdr["START"] = f"{frame.frame_angle or frame.scan_start:.6f}"
     hdr["INCREME"] = f"{frame.scan_increme:.6f}"
     hdr["DETPAR"] = "0.0 0.0 0.0 0.0 0.0 0.0"  # swing removed; see README
     hdr["MINIMUM"] = str(int(img.min()))
@@ -1135,16 +1126,14 @@ def transform_frame(
     write_mask: bool = False,
     jacobian: str = "none",
     fmt: str = "img",
-    phi_start: float | None = None,
-    frame_index: int | None = None,
+    angle_override: float | None = None,
 ) -> dict:
     """Re-project one frame onto the flat virtual detector."""
     frame, img = read_frame(path)
-    if (phi_start is not None and frame.axis_id == 3
-            and frame.phi_deg == 0.0 and frame.scan_increme):
-        # header carries no per-frame angle for this phi run: the caller's
-        # initial phi plus the position in the series supplies it
-        frame.phi_deg = phi_start + (frame_index or 0) * frame.scan_increme
+    if angle_override is not None:
+        # series-level angle (--recompute-angles / --phi-start): the header
+        # does not carry this frame's spindle angle, the caller supplies it
+        frame.frame_angle = angle_override
     tilted = TiltedPanel.from_frame(frame, two_theta_sign, detpar_yaw, omega_axis)
 
     D_v = virtual_distance(tilted, vdist_mode, vdist_value)
@@ -1645,7 +1634,49 @@ def cmd_angles(args) -> int:
               f"phi={frame.phi_deg:.4f} chi={frame.chi_deg:.4f}")
         print(f"    parsed scan : start={frame.scan_start:.4f} "
               f"increme={frame.scan_increme:.4f} number={frame.number}")
+        print(f"    frame angle : {frame.frame_angle:.4f} deg "
+              "(written to OSC_START and PHI)")
     return 0
+
+
+def _filename_number(path: str):
+    """Trailing digits of the file stem (the reference script's frame number)."""
+    m = re.search(r"(\d+)$", os.path.splitext(os.path.basename(path))[0])
+    return int(m.group(1)) if m else None
+
+
+def _peek_angle(path: str):
+    """(frame_angle, frame_number, increment) from the header alone."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return 0.0, None, 0.0
+    if head.lstrip().startswith(b"{"):
+        items, _hb = parse_smv_header(head)
+        return (float(items.get("OSC_START", 0.0) or 0.0), None,
+                float(items.get("OSC_RANGE", 0.0) or 0.0))
+    txt = head.decode("ascii", errors="replace")
+    ang = rng = num = None
+    for off in range(0, (len(txt) // 80) * 80, 80):
+        card = txt[off:off + 80]
+        key = card[:7].strip()
+        if key == "START" and ang is None:
+            try:
+                ang = float(card[8:].split()[0])
+            except (ValueError, IndexError):
+                pass
+        elif key == "INCREME" and rng is None:
+            try:
+                rng = float(card[8:].split()[0])
+            except (ValueError, IndexError):
+                pass
+        elif key == "NUMBER" and num is None:
+            try:
+                num = int(float(card[8:].split()[0]))
+            except (ValueError, IndexError):
+                pass
+    return (ang or 0.0), num, (rng or 0.0)
 
 
 def cmd_transform(args) -> int:
@@ -1654,6 +1685,30 @@ def cmd_transform(args) -> int:
         print("no files matched", file=sys.stderr)
         return 2
     os.makedirs(args.out_dir, exist_ok=True)
+    # series-level angles: either recomputed from the first frame
+    # (--recompute-angles) or from an explicit start (--phi-start)
+    angle_overrides: list = [None] * len(paths)
+    if args.recompute_angles or args.phi_start is not None:
+        a0, n0, r0 = _peek_angle(paths[0])
+        base = args.phi_start if args.phi_start is not None else a0
+        fn0 = _filename_number(paths[0])
+        for i, p in enumerate(paths):
+            _a, n_card, r = _peek_angle(p)
+            fn = _filename_number(p)
+            if fn is not None and fn0 is not None:
+                step = fn - fn0
+            elif n_card is not None and n0 is not None:
+                step = n_card - n0
+            else:
+                step = i
+            angle_overrides[i] = base + step * (r if r is not None else 0.0)
+    elif len(paths) >= 2:
+        a1, _n1, r1 = _peek_angle(paths[0])
+        a2, _n2, _r2 = _peek_angle(paths[1])
+        if r1 and abs(a2 - a1) < 1e-9:
+            print("  [!] WARNING: START angle did not advance between frames "
+                  "1 and 2! Use --recompute-angles.", file=sys.stderr)
+
     rc = 0
     for idx, path in enumerate(paths):
         base = os.path.basename(path)
@@ -1662,6 +1717,7 @@ def cmd_transform(args) -> int:
         # keep the input's own name, only the extension changes
         out_stem = stem + args.suffix
         out_path = os.path.join(args.out_dir, f"{out_stem}{ext}")
+        override = angle_overrides[idx] if angle_overrides else None
         if not re.search(r"\d+$", out_stem):
             # MOSFLM and dxtbx derive the image template from the filename and
             # want the frame number as digits ENDING the stem; warn rather
@@ -1683,8 +1739,7 @@ def cmd_transform(args) -> int:
                 beam_col=args.beam_col,
                 beam_row=args.beam_row,
                 fill=args.fill,
-                phi_start=args.phi_start,
-                frame_index=idx,
+                angle_override=override,
                 two_theta_sign=args.two_theta_sign,
                 detpar_yaw=not args.no_detpar_yaw,
                 omega_axis=OMEGA_AXIS_CHOICES[args.omega_axis],
@@ -1722,8 +1777,9 @@ def cmd_mksynth(args) -> int:
             beam_row=args.beam_row,
             wavelength=args.wavelength,
         )
-        f.omega_deg = args.osc_start + i * args.osc_width
-        f.scan_start = args.osc_start
+        f.scan_start = args.osc_start + i * args.osc_width
+        f.frame_angle = f.scan_start
+        f.omega_deg = f.scan_start
         f.scan_increme = args.osc_width
         f.number = i + 1
         f.header["ANGLES"] = (
@@ -2291,19 +2347,20 @@ def test_scan_increment(tmpdir):
         src = os.path.join(td, "inc_0001.sfrm")
         f = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
                          beam_col=20.0, beam_row=32.0)
-        f.scan_start = 5.0
+        f.scan_start = 5.25
+        f.frame_angle = 5.25
         f.scan_increme = 0.25
-        f.omega_deg = 5.25
         img, _ = _synth_image(TiltedPanel.from_frame(f), spots=((4.0, 0.0),))
         write_frame(src, img, f, two_theta_deg=0.0,
                     beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
                     distance_mm=f.distance_mm)
 
-        # 1. SIMX round trip: START/INCREME/ANGLES cards agree with fields
+        # 1. SIMX round trip: START/INCREME cards agree with the fields and
+        #    the per-frame angle is the START card (reference convention)
         f2, _ = read_frame(src)
-        assert abs(f2.scan_start - 5.0) < 1e-9, f2.scan_start
+        assert abs(f2.scan_start - 5.25) < 1e-9, f2.scan_start
         assert abs(f2.scan_increme - 0.25) < 1e-9, f2.scan_increme
-        assert abs(f2.omega_deg - 5.25) < 1e-9, f2.omega_deg
+        assert abs(f2.frame_angle - 5.25) < 1e-9, f2.frame_angle
 
         # 2. .img output: OSC_START = per-frame angle, OSC_RANGE = increment
         dst = os.path.join(td, "inc_0001_flat.img")
@@ -2329,121 +2386,78 @@ def test_scan_increment(tmpdir):
 
 
 def test_phi_scan(tmpdir):
-    """A phi scan gives every output image its own phi, on the phi axis.
+    """Per-frame crystal angle: START/OSC_START in, OSC_START+PHI out.
 
-    For a phi scan the spindle IS phi: SIMX carries the per-frame angle in
-    ANGLES[2], SMV in OSC_START (with a constant PHI item).  Either way the
-    transformed .img must show the incrementing value in PHI and OSC_START.
+    Following the reference sfrm2imosflm.py: the per-frame spindle/crystal
+    angle comes from the START card (SIMX) or OSC_START (SMV) - never from
+    the PHI item or a per-axis guess - and the .img writer puts the same
+    value into OSC_START and PHI.  --phi-start / --recompute-angles supply
+    the angle for writers whose header does not advance it.
     """
     import tempfile
 
     with tempfile.TemporaryDirectory(dir=tmpdir) as td:
         f = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
                          beam_col=20.0, beam_row=32.0)
-        f.axis_id = 3
-        f.header["AXIS"] = "3"
         f.scan_increme = 0.5
         img, _ = _synth_image(TiltedPanel.from_frame(f), spots=((4.0, 0.0),))
 
+        # SIMX: per-frame angle from the START card
         paths = []
-        for i, phi in enumerate((10.0, 10.5)):
-            f.phi_deg = phi
-            f.omega_deg = 0.0
+        for i, ang in enumerate((10.0, 10.5)):
+            f.scan_start = ang
+            f.frame_angle = ang
             p = os.path.join(td, f"phi_{i+1:04d}.sfrm")
             write_frame(p, img, f, two_theta_deg=0.0,
                         beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
                         distance_mm=f.distance_mm)
             paths.append(p)
-        got = [(fr.axis_id, fr.phi_deg) for fr, _ in map(read_frame, paths)]
-        assert got == [(3, 10.0), (3, 10.5)], got
-
+        got = [fr.frame_angle for fr, _ in map(read_frame, paths)]
+        assert got == [10.0, 10.5], got
         for i, p in enumerate(paths):
             dst = os.path.join(td, f"phi_{i+1:04d}_flat.img")
             transform_frame(p, dst, interp="nearest", fmt="img",
                             beam_col=31.5, beam_row=31.5)
             with open(dst, "rb") as fh:
                 items, _hb = parse_smv_header(fh.read(65536))
-            assert items["AXIS"] == "phi"
             expect = 10.0 + 0.5 * i
             assert abs(float(items["PHI"]) - expect) < 1e-4, items["PHI"]
             assert abs(float(items["OSC_START"]) - expect) < 1e-4, items["OSC_START"]
 
-        # SMV phi input: increment in OSC_START (spindle), PHI item constant
-        f.phi_deg = 20.25
-        smv_in = os.path.join(td, "phi_smv_0001.img")
-        write_frame(smv_in, img, f, two_theta_deg=0.0,
+        # SMV: per-frame angle from OSC_START; the PHI item is not a source
+        f.scan_start = 20.25
+        f.frame_angle = 20.25
+        smv = os.path.join(td, "phi_smv_0001.img")
+        write_frame(smv, img, f, two_theta_deg=0.0,
                     beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
                     distance_mm=f.distance_mm, fmt="img")
-        raw = open(smv_in, "rb").read()
-        # keep the byte length identical so HEADER_BYTES stays valid
+        fr2, _ = read_frame(smv)
+        assert abs(fr2.frame_angle - 20.25) < 1e-4, fr2.frame_angle
+        raw = open(smv, "rb").read()
         patched = raw.replace(b"PHI=20.2500;", b"PHI= 0.0000;", 1)
         assert patched != raw
-        smv_in2 = os.path.join(td, "phi_smv_const_0001.img")
-        open(smv_in2, "wb").write(patched)
-        fr2, _ = read_frame(smv_in2)
-        assert fr2.axis_id == 3
-        assert abs(fr2.phi_deg - 20.25) < 1e-4, fr2.phi_deg   # from OSC_START
+        smv2 = os.path.join(td, "phi_smv_nophi_0001.img")
+        open(smv2, "wb").write(patched)
+        fr3, _ = read_frame(smv2)
+        assert abs(fr3.frame_angle - 20.25) < 1e-4, fr3.frame_angle
 
-        # ... and the mirror shape: PHI carries the increment, OSC_START the
-        # constant omega -> the PHI item must win, not be overwritten
-        raw2 = open(smv_in, "rb").read()
-        patched_a = raw2.replace(b"OSC_START=20.2500;", b"OSC_START= 0.0000;", 1)
-        assert patched_a != raw2
-        smv_in3 = os.path.join(td, "phi_smv_phicarry_0001.img")
-        open(smv_in3, "wb").write(patched_a)
-        fr3, _ = read_frame(smv_in3)
-        assert fr3.axis_id == 3
-        assert abs(fr3.phi_deg - 20.25) < 1e-4, fr3.phi_deg   # from the PHI item
-
-        # SIMX phi run that does not repeat phi per frame: phi is derived as
-        # START + (frame-1)*INCREME (omega is never used for this)
-        f5 = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
-                          beam_col=20.0, beam_row=32.0)
-        f5.axis_id = 3
-        f5.header["AXIS"] = "3"
-        f5.header["NUMBER"] = "3"
-        f5.header["ANGLES"] = "0.000000 0.000000 0.000000 0.000000"
-        f5.scan_start = 10.0
-        f5.scan_increme = 0.5
-        f5.omega_deg = 0.0
-        f5.phi_deg = 0.0
-        src5 = os.path.join(td, "phi_derived_0003.sfrm")
-        write_frame(src5, img, f5, two_theta_deg=0.0,
-                    beam_col_px=f5.beam_col_px, beam_row_px=f5.beam_row_px,
-                    distance_mm=f5.distance_mm)
-        f6, _ = read_frame(src5)
-        assert abs(f6.phi_deg - 11.0) < 1e-9, f6.phi_deg
-        dst5 = os.path.join(td, "phi_derived_0003_flat.img")
-        transform_frame(src5, dst5, interp="nearest", fmt="img",
-                        beam_col=31.5, beam_row=31.5)
-        with open(dst5, "rb") as fh:
-            items5, _hb5 = parse_smv_header(fh.read(65536))
-        assert abs(float(items5["PHI"]) - 11.0) < 1e-4, items5["PHI"]
-        assert abs(float(items5["OSC_START"]) - 11.0) < 1e-4, items5["OSC_START"]
-
-        # a run whose headers carry NO per-frame angle at all: --phi-start
-        # supplies it, phi(i) = phi_start + i * increment
-        f7 = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
-                          beam_col=20.0, beam_row=32.0)
-        f7.axis_id = 3
-        f7.scan_increme = 0.5
-        f7.omega_deg = 0.0
-        f7.phi_deg = 0.0
+        # header carries no angle at all: the series override supplies it
+        f.scan_start = 0.0
+        f.frame_angle = 0.0
         bare = os.path.join(td, "bare_0001.img")
-        write_frame(bare, img, f7, two_theta_deg=0.0,
-                    beam_col_px=f7.beam_col_px, beam_row_px=f7.beam_row_px,
-                    distance_mm=f7.distance_mm, fmt="img")
-        fr7, _ = read_frame(bare)
-        assert fr7.phi_deg == 0.0, fr7.phi_deg
+        write_frame(bare, img, f, two_theta_deg=0.0,
+                    beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                    distance_mm=f.distance_mm, fmt="img")
+        fr4, _ = read_frame(bare)
+        assert fr4.frame_angle == 0.0
         for i in (0, 1):
             dst7 = os.path.join(td, f"bare_{i}_flat.img")
             transform_frame(bare, dst7, interp="nearest", fmt="img",
                             beam_col=31.5, beam_row=31.5,
-                            phi_start=10.0, frame_index=i)
+                            angle_override=10.0 + 0.5 * i)
             with open(dst7, "rb") as fh:
                 it7, _h7 = parse_smv_header(fh.read(65536))
             assert abs(float(it7["PHI"]) - (10.0 + 0.5 * i)) < 1e-4, it7["PHI"]
-
 
 TESTS = [
     test_identity_mapping,
@@ -2533,6 +2547,10 @@ def build_parser():
     sp.add_argument("--suffix", default="",
                     help="appended to the input stem; default keeps the "
                          "input's own name (only the extension changes)")
+    sp.add_argument("--recompute-angles", action="store_true",
+                    help="recompute the per-frame angle as "
+                         "first_frame_angle + (frame - first_frame)*increment, "
+                         "for writers whose START card does not advance")
     sp.add_argument("--phi-start", type=float, default=None,
                     help="initial phi of the series, for runs whose headers "
                          "carry no per-frame angle: phi(frame i) = "
