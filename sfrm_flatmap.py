@@ -486,14 +486,19 @@ def parse_smv(path: str):
     f.beam_row_px = float(items.get("BEAM_CENTER_X", 0.0)) / px   # slow axis
     f.axis_id = {"2theta": 1, "omega": 2, "phi": 3, "chi": 4}.get(
         items.get("AXIS", "").lower(), 2)
-    # For a phi/chi scan the spindle rotation motor IS that axis, so the
-    # per-frame angle arrives in OSC_START (the "spindle start" item), not in
-    # omega.  Put it in the field the axis names, otherwise every image of a
-    # phi run shows the same phi.
+    # Where the per-frame scan angle lives depends on the writer and the
+    # axis: for an omega scan it is OSC_START; for a phi scan some writers
+    # put it in OSC_START ("spindle start") and leave PHI at 0, others put it
+    # in PHI and leave OSC_START at the (constant) omega.  Respect the item
+    # that actually carries a value instead of overwriting one with the
+    # other - that overwrite is what swapped omega and phi.
+    osc = f.omega_deg
     if f.axis_id == 3:
-        f.phi_deg = f.omega_deg
+        if f.phi_deg == 0.0:
+            f.phi_deg = osc          # phi run carrying its angle in OSC_START
+        # else: PHI item already carries the per-frame phi - keep it
     elif f.axis_id == 4:
-        f.chi_deg = f.omega_deg
+        f.chi_deg = osc              # SMV headers have no CHI item
     f.det_name = items.get("DETECTOR_SN", "")
     return f, img
 
@@ -2337,6 +2342,17 @@ def test_phi_scan(tmpdir):
         fr2, _ = read_frame(smv_in2)
         assert fr2.axis_id == 3
         assert abs(fr2.phi_deg - 20.25) < 1e-4, fr2.phi_deg   # from OSC_START
+
+        # ... and the mirror shape: PHI carries the increment, OSC_START the
+        # constant omega -> the PHI item must win, not be overwritten
+        raw2 = open(smv_in, "rb").read()
+        patched_a = raw2.replace(b"OSC_START=20.2500;", b"OSC_START= 0.0000;", 1)
+        assert patched_a != raw2
+        smv_in3 = os.path.join(td, "phi_smv_phicarry_0001.img")
+        open(smv_in3, "wb").write(patched_a)
+        fr3, _ = read_frame(smv_in3)
+        assert fr3.axis_id == 3
+        assert abs(fr3.phi_deg - 20.25) < 1e-4, fr3.phi_deg   # from the PHI item
 
 
 TESTS = [
