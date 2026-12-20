@@ -346,7 +346,7 @@ the *new* geometry:
 | `SIZE1` / `SIZE2` | columns / rows (fast / slow) |
 | `PIXEL_SIZE`, `DISTANCE` | unchanged pixel size; virtual distance D_v |
 | `TWOTHETA` | `0.0000` (the swing is removed) |
-| `OSC_START`, `OSC_RANGE`, `WAVELENGTH`, `TIME`, `PHI`, `AXIS` | carried over from the input frame; **axis-aware**: for a phi or chi scan the spindle *is* that axis, so `OSC_START` and the axis field (`PHI`/`CHI`) both carry the per-frame incrementing angle (SIMX: `ANGLES[2]`/`[3]`; SMV: `OSC_START`, whose `PHI` item may be constant) |
+| `OSC_START`, `OSC_RANGE`, `WAVELENGTH`, `TIME`, `PHI`, `AXIS` | `PHI` = **crystal angle of this image**: the per-frame value from the input (`ANGLES[2]` / the `PHI` item), or - when the writer does not repeat it per frame - `START + (frame-1)*INCREME`; `OSC_START` mirrors it so tools that read the angle from there also see the rotation; `OSC_RANGE` = the per-frame increment. **omega is a detector-mounting constant (0/90/180/270), is not in the header and is never derived from scan items** |
 | `BEAM_CENTER_X` / `BEAM_CENTER_Y` | **millimetres**, X along the slow axis and Y along the fast axis (ADSC convention): `X = row_px * pixel`, `Y = col_px * pixel` |
 | `DENZO_XBEAM` / `DENZO_YBEAM` | **millimetres**, denzo/MOSFLM convention: X fast, Y slow (`X = col_px * pixel`, `Y = row_px * pixel`). MOSFLM/denzo read *these*, not `BEAM_CENTER_*`, so omitting them leaves MOSFLM without a beam |
 | `BIN` / `ADC` | `none` / `fast` - present in every real ADSC header; some readers look for them |

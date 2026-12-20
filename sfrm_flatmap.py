@@ -314,6 +314,15 @@ def parse_frame(path: str) -> SfrmFrame:
     f.scan_increme = float(hdr.get("INCREME", "0").split()[0])
     f.exposure_time = float(hdr.get("CUMULAT", hdr.get("ELAPSDA", "1.0")).split()[0])
 
+    # phi is the crystal angle.  Writers that do not repeat it per frame leave
+    # the ANGLES phi slot at 0; then it is phi = start + (frame-1)*increment,
+    # with START the initial phi of a phi run.  omega (a detector mounting
+    # constant) is never used here.
+    _num = int(float(hdr["NUMBER"].split()[0])) if hdr.get("NUMBER") else 0
+    if (f.axis_id == 3 and f.phi_deg == 0.0 and f.scan_increme != 0.0
+            and _num > 1):
+        f.phi_deg = f.scan_start + (_num - 1) * f.scan_increme
+
     ccd = _floats(hdr.get("CCDPARM", ""), [0, 0, 0, 0, 0])[:5]
     if ccd[1] > 0 and ccd[2] > 0:
         f.gain = ccd[2] / ccd[1]
@@ -486,19 +495,17 @@ def parse_smv(path: str):
     f.beam_row_px = float(items.get("BEAM_CENTER_X", 0.0)) / px   # slow axis
     f.axis_id = {"2theta": 1, "omega": 2, "phi": 3, "chi": 4}.get(
         items.get("AXIS", "").lower(), 2)
-    # Where the per-frame scan angle lives depends on the writer and the
-    # axis: for an omega scan it is OSC_START; for a phi scan some writers
-    # put it in OSC_START ("spindle start") and leave PHI at 0, others put it
-    # in PHI and leave OSC_START at the (constant) omega.  Respect the item
-    # that actually carries a value instead of overwriting one with the
-    # other - that overwrite is what swapped omega and phi.
-    osc = f.omega_deg
-    if f.axis_id == 3:
-        if f.phi_deg == 0.0:
-            f.phi_deg = osc          # phi run carrying its angle in OSC_START
-        # else: PHI item already carries the per-frame phi - keep it
-    elif f.axis_id == 4:
-        f.chi_deg = osc              # SMV headers have no CHI item
+    # phi is the crystal angle: it starts at an initial value and increments
+    # with the crystal rotation.  omega is a detector mounting constant
+    # (0/90/180/270) that is NOT part of the scan and is not in the header -
+    # never derive a per-frame angle from it.  The per-frame phi lives in the
+    # PHI item; writers that park the spindle angle in OSC_START instead
+    # (PHI == 0) fall back to it; SMV headers carry no frame index, so the
+    # start+increment derivation is a SIMX-only fallback (see parse_frame).
+    if f.axis_id == 3 and f.phi_deg == 0.0 and f.omega_deg != 0.0:
+        f.phi_deg = f.omega_deg
+    elif f.axis_id == 4 and f.phi_deg == 0.0 and f.omega_deg != 0.0:
+        f.chi_deg = f.omega_deg      # SMV headers have no CHI item
     f.det_name = items.get("DETECTOR_SN", "")
     return f, img
 
@@ -2353,6 +2360,32 @@ def test_phi_scan(tmpdir):
         fr3, _ = read_frame(smv_in3)
         assert fr3.axis_id == 3
         assert abs(fr3.phi_deg - 20.25) < 1e-4, fr3.phi_deg   # from the PHI item
+
+        # SIMX phi run that does not repeat phi per frame: phi is derived as
+        # START + (frame-1)*INCREME (omega is never used for this)
+        f5 = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
+                          beam_col=20.0, beam_row=32.0)
+        f5.axis_id = 3
+        f5.header["AXIS"] = "3"
+        f5.header["NUMBER"] = "3"
+        f5.header["ANGLES"] = "0.000000 0.000000 0.000000 0.000000"
+        f5.scan_start = 10.0
+        f5.scan_increme = 0.5
+        f5.omega_deg = 0.0
+        f5.phi_deg = 0.0
+        src5 = os.path.join(td, "phi_derived_0003.sfrm")
+        write_frame(src5, img, f5, two_theta_deg=0.0,
+                    beam_col_px=f5.beam_col_px, beam_row_px=f5.beam_row_px,
+                    distance_mm=f5.distance_mm)
+        f6, _ = read_frame(src5)
+        assert abs(f6.phi_deg - 11.0) < 1e-9, f6.phi_deg
+        dst5 = os.path.join(td, "phi_derived_0003_flat.img")
+        transform_frame(src5, dst5, interp="nearest", fmt="img",
+                        beam_col=31.5, beam_row=31.5)
+        with open(dst5, "rb") as fh:
+            items5, _hb5 = parse_smv_header(fh.read(65536))
+        assert abs(float(items5["PHI"]) - 11.0) < 1e-4, items5["PHI"]
+        assert abs(float(items5["OSC_START"]) - 11.0) < 1e-4, items5["OSC_START"]
 
 
 TESTS = [
