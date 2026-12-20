@@ -486,6 +486,14 @@ def parse_smv(path: str):
     f.beam_row_px = float(items.get("BEAM_CENTER_X", 0.0)) / px   # slow axis
     f.axis_id = {"2theta": 1, "omega": 2, "phi": 3, "chi": 4}.get(
         items.get("AXIS", "").lower(), 2)
+    # For a phi/chi scan the spindle rotation motor IS that axis, so the
+    # per-frame angle arrives in OSC_START (the "spindle start" item), not in
+    # omega.  Put it in the field the axis names, otherwise every image of a
+    # phi run shows the same phi.
+    if f.axis_id == 3:
+        f.phi_deg = f.omega_deg
+    elif f.axis_id == 4:
+        f.chi_deg = f.omega_deg
     f.det_name = items.get("DETECTOR_SN", "")
     return f, img
 
@@ -516,6 +524,11 @@ def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
     img = np.clip(img, 0, 65535)
     px = frame.pixel_size_mm
 
+    # the scan angle of THIS frame, on the axis the header names: for a phi
+    # or chi scan the spindle is that axis, so OSC_START ("spindle start for
+    # this image") carries it as well as the axis field itself.
+    scan_angle = {2: frame.omega_deg, 3: frame.phi_deg,
+                  4: frame.chi_deg}.get(frame.axis_id, frame.omega_deg)
     items = [
         ("DIM", "2"),
         ("TYPE", "unsigned_short"),
@@ -528,7 +541,7 @@ def write_smv(path: str, pixels: np.ndarray, frame: SfrmFrame, *,
         ("PIXEL_SIZE", f"{px:.6f}"),
         ("DISTANCE", f"{distance_mm:.6f}"),
         ("TWOTHETA", f"{two_theta_deg:.4f}"),
-        ("OSC_START", f"{frame.omega_deg:.4f}"),
+        ("OSC_START", f"{scan_angle:.4f}"),
         ("OSC_RANGE", f"{frame.scan_increme:.4f}"),
         ("WAVELENGTH", f"{frame.wavelength:.6f}"),
         # ADSC convention: millimetres, X along the slow axis, Y along the
@@ -2269,6 +2282,63 @@ def test_scan_increment(tmpdir):
         assert abs(f4.scan_increme - 0.5) < 1e-9, f4.scan_increme
 
 
+def test_phi_scan(tmpdir):
+    """A phi scan gives every output image its own phi, on the phi axis.
+
+    For a phi scan the spindle IS phi: SIMX carries the per-frame angle in
+    ANGLES[2], SMV in OSC_START (with a constant PHI item).  Either way the
+    transformed .img must show the incrementing value in PHI and OSC_START.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=tmpdir) as td:
+        f = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
+                         beam_col=20.0, beam_row=32.0)
+        f.axis_id = 3
+        f.header["AXIS"] = "3"
+        f.scan_increme = 0.5
+        img, _ = _synth_image(TiltedPanel.from_frame(f), spots=((4.0, 0.0),))
+
+        paths = []
+        for i, phi in enumerate((10.0, 10.5)):
+            f.phi_deg = phi
+            f.omega_deg = 0.0
+            p = os.path.join(td, f"phi_{i+1:04d}.sfrm")
+            write_frame(p, img, f, two_theta_deg=0.0,
+                        beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                        distance_mm=f.distance_mm)
+            paths.append(p)
+        got = [(fr.axis_id, fr.phi_deg) for fr, _ in map(read_frame, paths)]
+        assert got == [(3, 10.0), (3, 10.5)], got
+
+        for i, p in enumerate(paths):
+            dst = os.path.join(td, f"phi_{i+1:04d}_flat.img")
+            transform_frame(p, dst, interp="nearest", fmt="img",
+                            beam_col=31.5, beam_row=31.5)
+            with open(dst, "rb") as fh:
+                items, _hb = parse_smv_header(fh.read(65536))
+            assert items["AXIS"] == "phi"
+            expect = 10.0 + 0.5 * i
+            assert abs(float(items["PHI"]) - expect) < 1e-4, items["PHI"]
+            assert abs(float(items["OSC_START"]) - expect) < 1e-4, items["OSC_START"]
+
+        # SMV phi input: increment in OSC_START (spindle), PHI item constant
+        f.phi_deg = 20.25
+        smv_in = os.path.join(td, "phi_smv_0001.img")
+        write_frame(smv_in, img, f, two_theta_deg=0.0,
+                    beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                    distance_mm=f.distance_mm, fmt="img")
+        raw = open(smv_in, "rb").read()
+        # keep the byte length identical so HEADER_BYTES stays valid
+        patched = raw.replace(b"PHI=20.2500;", b"PHI= 0.0000;", 1)
+        assert patched != raw
+        smv_in2 = os.path.join(td, "phi_smv_const_0001.img")
+        open(smv_in2, "wb").write(patched)
+        fr2, _ = read_frame(smv_in2)
+        assert fr2.axis_id == 3
+        assert abs(fr2.phi_deg - 20.25) < 1e-4, fr2.phi_deg   # from OSC_START
+
+
 TESTS = [
     test_identity_mapping,
     test_beam_is_centred,
@@ -2284,6 +2354,7 @@ TESTS = [
     test_smv_output,
     test_output_naming,
     test_scan_increment,
+    test_phi_scan,
 ]
 
 
@@ -2299,7 +2370,8 @@ def cmd_selftest(args) -> int:
             try:
                 if t in (test_end_to_end, test_sfrm_roundtrip,
                          test_jacobian_apply_flag, test_smv_output,
-                         test_output_naming, test_scan_increment):
+                         test_output_naming, test_scan_increment,
+                         test_phi_scan):
                     t(td)
                 else:
                     t()
