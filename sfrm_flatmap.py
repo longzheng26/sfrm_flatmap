@@ -1135,9 +1135,16 @@ def transform_frame(
     write_mask: bool = False,
     jacobian: str = "none",
     fmt: str = "img",
+    phi_start: float | None = None,
+    frame_index: int | None = None,
 ) -> dict:
     """Re-project one frame onto the flat virtual detector."""
     frame, img = read_frame(path)
+    if (phi_start is not None and frame.axis_id == 3
+            and frame.phi_deg == 0.0 and frame.scan_increme):
+        # header carries no per-frame angle for this phi run: the caller's
+        # initial phi plus the position in the series supplies it
+        frame.phi_deg = phi_start + (frame_index or 0) * frame.scan_increme
     tilted = TiltedPanel.from_frame(frame, two_theta_sign, detpar_yaw, omega_axis)
 
     D_v = virtual_distance(tilted, vdist_mode, vdist_value)
@@ -1616,6 +1623,31 @@ def cmd_signcheck(args) -> int:
     return 0
 
 
+def cmd_angles(args) -> int:
+    """Dump the angle-related header items and what the parser made of them.
+
+    Diagnostic for pinning down a writer's angle convention: prints the raw
+    items (SIMX and SMV spellings alike) next to the parsed per-frame angle.
+    """
+    for path in _expand(args.files):
+        try:
+            frame, _ = read_frame(path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"{path}: ERROR {exc}")
+            continue
+        print(os.path.basename(path))
+        for k in ("AXIS", "ANGLES", "START", "INCREME", "NUMBER",
+                  "PHI", "OSC_START", "OSC_RANGE"):
+            if k in frame.header:
+                print(f"    {k:<10s}: {frame.header[k]}")
+        print(f"    parsed axis : id={frame.axis_id} ({frame.axis_name})")
+        print(f"    parsed angles: omega={frame.omega_deg:.4f} "
+              f"phi={frame.phi_deg:.4f} chi={frame.chi_deg:.4f}")
+        print(f"    parsed scan : start={frame.scan_start:.4f} "
+              f"increme={frame.scan_increme:.4f} number={frame.number}")
+    return 0
+
+
 def cmd_transform(args) -> int:
     paths = _expand(args.files)
     if not paths:
@@ -1623,7 +1655,7 @@ def cmd_transform(args) -> int:
         return 2
     os.makedirs(args.out_dir, exist_ok=True)
     rc = 0
-    for path in paths:
+    for idx, path in enumerate(paths):
         base = os.path.basename(path)
         stem = base.rsplit(".", 1)[0]
         ext = ".img" if args.format == "img" else ".sfrm"
@@ -1651,6 +1683,8 @@ def cmd_transform(args) -> int:
                 beam_col=args.beam_col,
                 beam_row=args.beam_row,
                 fill=args.fill,
+                phi_start=args.phi_start,
+                frame_index=idx,
                 two_theta_sign=args.two_theta_sign,
                 detpar_yaw=not args.no_detpar_yaw,
                 omega_axis=OMEGA_AXIS_CHOICES[args.omega_axis],
@@ -2387,6 +2421,29 @@ def test_phi_scan(tmpdir):
         assert abs(float(items5["PHI"]) - 11.0) < 1e-4, items5["PHI"]
         assert abs(float(items5["OSC_START"]) - 11.0) < 1e-4, items5["OSC_START"]
 
+        # a run whose headers carry NO per-frame angle at all: --phi-start
+        # supplies it, phi(i) = phi_start + i * increment
+        f7 = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
+                          beam_col=20.0, beam_row=32.0)
+        f7.axis_id = 3
+        f7.scan_increme = 0.5
+        f7.omega_deg = 0.0
+        f7.phi_deg = 0.0
+        bare = os.path.join(td, "bare_0001.img")
+        write_frame(bare, img, f7, two_theta_deg=0.0,
+                    beam_col_px=f7.beam_col_px, beam_row_px=f7.beam_row_px,
+                    distance_mm=f7.distance_mm, fmt="img")
+        fr7, _ = read_frame(bare)
+        assert fr7.phi_deg == 0.0, fr7.phi_deg
+        for i in (0, 1):
+            dst7 = os.path.join(td, f"bare_{i}_flat.img")
+            transform_frame(bare, dst7, interp="nearest", fmt="img",
+                            beam_col=31.5, beam_row=31.5,
+                            phi_start=10.0, frame_index=i)
+            with open(dst7, "rb") as fh:
+                it7, _h7 = parse_smv_header(fh.read(65536))
+            assert abs(float(it7["PHI"]) - (10.0 + 0.5 * i)) < 1e-4, it7["PHI"]
+
 
 TESTS = [
     test_identity_mapping,
@@ -2476,6 +2533,11 @@ def build_parser():
     sp.add_argument("--suffix", default="",
                     help="appended to the input stem; default keeps the "
                          "input's own name (only the extension changes)")
+    sp.add_argument("--phi-start", type=float, default=None,
+                    help="initial phi of the series, for runs whose headers "
+                         "carry no per-frame angle: phi(frame i) = "
+                         "--phi-start + i * OSC_RANGE/INCREME over the "
+                         "sorted file list")
     sp.add_argument("--format", choices=("img", "sfrm"), default="img",
                     help="output format: ADSC SMV (.img, default) or "
                          "Bruker SIMX (.sfrm)")
@@ -2533,6 +2595,13 @@ def build_parser():
     sp = sub.add_parser("selftest", help="run the internal test suite")
     sp.add_argument("tests", nargs="*")
     sp.set_defaults(func=cmd_selftest)
+
+    sp = sub.add_parser(
+        "angles",
+        help="dump angle-related header items and the parsed per-frame angle",
+    )
+    sp.add_argument("files", nargs="+")
+    sp.set_defaults(func=cmd_angles)
 
     return p
 
