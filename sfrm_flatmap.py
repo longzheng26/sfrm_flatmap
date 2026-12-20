@@ -670,6 +670,11 @@ def write_frame(
         f"{frame.phi_deg:.6f} {frame.chi_deg:.6f}"
     )
     hdr["ENDING"] = hdr["ANGLES"]
+    # stamp the scan cards from the parsed FIELDS, not from the copied input
+    # header: a stale INCREME card here is what made downstream tools read
+    # the wrong oscillation increment (and then wrote it into OSC_RANGE).
+    hdr["START"] = f"{frame.scan_start:.6f}"
+    hdr["INCREME"] = f"{frame.scan_increme:.6f}"
     hdr["DETPAR"] = "0.0 0.0 0.0 0.0 0.0 0.0"  # swing removed; see README
     hdr["MINIMUM"] = str(int(img.min()))
     hdr["MAXIMUM"] = str(int(img.max()))
@@ -2213,6 +2218,57 @@ def test_output_naming(tmpdir):
 
 
 
+def test_scan_increment(tmpdir):
+    """The oscillation increment survives write -> read -> transform.
+
+    write_frame stamps START/INCREME from the parsed fields (a stale copied
+    INCREME card used to leak the wrong increment into .sfrm outputs and
+    from there into the .img OSC_RANGE); the .img header must carry the
+    per-frame angle and the increment.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=tmpdir) as td:
+        src = os.path.join(td, "inc_0001.sfrm")
+        f = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
+                         beam_col=20.0, beam_row=32.0)
+        f.scan_start = 5.0
+        f.scan_increme = 0.25
+        f.omega_deg = 5.25
+        img, _ = _synth_image(TiltedPanel.from_frame(f), spots=((4.0, 0.0),))
+        write_frame(src, img, f, two_theta_deg=0.0,
+                    beam_col_px=f.beam_col_px, beam_row_px=f.beam_row_px,
+                    distance_mm=f.distance_mm)
+
+        # 1. SIMX round trip: START/INCREME/ANGLES cards agree with fields
+        f2, _ = read_frame(src)
+        assert abs(f2.scan_start - 5.0) < 1e-9, f2.scan_start
+        assert abs(f2.scan_increme - 0.25) < 1e-9, f2.scan_increme
+        assert abs(f2.omega_deg - 5.25) < 1e-9, f2.omega_deg
+
+        # 2. .img output: OSC_START = per-frame angle, OSC_RANGE = increment
+        dst = os.path.join(td, "inc_0001_flat.img")
+        transform_frame(src, dst, interp="nearest", fmt="img",
+                        beam_col=31.5, beam_row=31.5)
+        with open(dst, "rb") as fh:
+            items, _hb = parse_smv_header(fh.read(65536))
+        assert abs(float(items["OSC_START"]) - 5.25) < 1e-4, items["OSC_START"]
+        assert abs(float(items["OSC_RANGE"]) - 0.25) < 1e-4, items["OSC_RANGE"]
+
+        # 3. mksynth-style: a non-default oscillation width round trips
+        src3 = os.path.join(td, "inc2_0001.sfrm")
+        f3 = _synth_frame(0.0, D=50.0, px=0.1, nrows=64, ncols=64,
+                          beam_col=20.0, beam_row=32.0)
+        f3.scan_start = 0.0
+        f3.scan_increme = 0.5
+        f3.omega_deg = 0.5
+        write_frame(src3, img, f3, two_theta_deg=0.0,
+                    beam_col_px=f3.beam_col_px, beam_row_px=f3.beam_row_px,
+                    distance_mm=f3.distance_mm)
+        f4, _ = read_frame(src3)
+        assert abs(f4.scan_increme - 0.5) < 1e-9, f4.scan_increme
+
+
 TESTS = [
     test_identity_mapping,
     test_beam_is_centred,
@@ -2227,6 +2283,7 @@ TESTS = [
     test_jacobian_apply_flag,
     test_smv_output,
     test_output_naming,
+    test_scan_increment,
 ]
 
 
@@ -2242,7 +2299,7 @@ def cmd_selftest(args) -> int:
             try:
                 if t in (test_end_to_end, test_sfrm_roundtrip,
                          test_jacobian_apply_flag, test_smv_output,
-                         test_output_naming):
+                         test_output_naming, test_scan_increment):
                     t(td)
                 else:
                     t()

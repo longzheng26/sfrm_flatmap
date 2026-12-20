@@ -353,6 +353,11 @@ the *new* geometry:
 | `DATE`, `DETECTOR_SN`, `BEAMLINE` | carried over when the input header has them |
 
 Pixels are unsigned 16-bit little-endian, clipped with the clip reported.
+The SIMX writer also **stamps `START`/`INCREME` from the parsed fields** on
+every write (they used to be copied verbatim from the input header, so a
+stale `INCREME` card leaked the wrong oscillation increment into outputs and
+from there into the `.img` `OSC_RANGE`); the selftest `scan_increment`
+pins write -> read -> transform for a non-default width.
 The output was cross-checked against **dxtbx** and **dials.import**: identical
 pixels (sum and min/max), distance, pixel size, beam centre (mm) and
 wavelength.
